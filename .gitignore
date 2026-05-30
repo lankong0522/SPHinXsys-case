@@ -1,0 +1,20 @@
+# Build outputs
+.git-store/
+.vscode/
+bin/
+build/
+build_*/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+compile_commands.json
+
+# Temporary files and directories.
+*[Tt][Ee][Mm][Pp]*/
+*[Tt][Ee][Mm][Pp]*
+
+# Input assets, except parameter files kept under version control.
+input/*
+!input/
+!input/sph_parameter.in

@@ -1,0 +1,72 @@
+{
+    "version": 3,
+    "cmakeMinimumRequired": {
+        "major": 3,
+        "minor": 23,
+        "patch": 0
+    },
+    "configurePresets": [
+        {
+            "name": "linux-gcc-release",
+            "displayName": "Linux GCC Release Configure",
+            "description": "Configure for Linux with GCC in Release mode",
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/build_linux_gcc_release",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Release",
+                "CMAKE_C_COMPILER": "gcc",
+                "CMAKE_CXX_COMPILER": "g++",
+                "CMAKE_CXX_FLAGS": "-std=c++17 -O3 -fopenmp",
+                "CMAKE_EXE_LINKER_FLAGS": "-O3 -fopenmp"
+            }
+        },
+        {
+            "name": "linux-gcc-debug",
+            "displayName": "Linux GCC Debug Configure",
+            "description": "Configure for Linux with GCC in Debug mode",
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/build_linux_gcc_debug",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Debug",
+                "CMAKE_C_COMPILER": "gcc",
+                "CMAKE_CXX_COMPILER": "g++",
+                "CMAKE_CXX_FLAGS": "-std=c++17 -g -fopenmp",
+                "CMAKE_EXE_LINKER_FLAGS": "-g -fopenmp"
+            }
+        },
+        {
+            "name": "linux-gcc-relwithdebinfo",
+            "displayName": "Linux GCC RelWithDebInfo Configure",
+            "description": "Configure for Linux with GCC in RelWithDebInfo mode",
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/build_linux_gcc_relwithdebinfo",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+                "CMAKE_C_COMPILER": "gcc",
+                "CMAKE_CXX_COMPILER": "g++",
+                "CMAKE_CXX_FLAGS": "-std=c++17 -O3 -g -DNDBUG -fopenmp -Wno-error=array-bounds -Wno-error=unused-variable",
+                "CMAKE_EXE_LINKER_FLAGS": "-g -fopenmp"
+            }
+        }
+    ],
+    "buildPresets": [
+        {
+            "name": "linux-gcc-release-build",
+            "configurePreset": "linux-gcc-release",
+            "description": "Build using Linux GCC in Release mode",
+            "jobs": 8
+        },
+        {
+            "name": "linux-gcc-debug-build",
+            "configurePreset": "linux-gcc-debug",
+            "description": "Build using Linux GCC in Debug mode",
+            "jobs": 8
+        },
+        {
+            "name": "linux-gcc-relwithdebinfo-build",
+            "configurePreset": "linux-gcc-relwithdebinfo",
+            "description": "Build using Linux GCC in RelWithDebInfo mode",
+            "jobs": 8
+        }
+    ]
+}

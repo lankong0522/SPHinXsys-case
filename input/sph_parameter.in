@@ -1,0 +1,18 @@
+0.001               lengthScale             //长度转换为国际单位的缩放因子
+0.2					gridMargin				//均匀网格的margin
+
+../input/sph/inlet.stl           filename_input_inlet    //inlet
+../input/sph/outlet.stl          filename_input_outlet   //outlet
+../input/sph/fluid.stl           filename_input_fluid    //fluid
+../input/sph/solid.stl           filename_input_solid    //solid
+
+//../input/cylinder2/inlet.stl           filename_input_inlet    //inlet
+//../input/cylinder2/outlet.stl          filename_input_outlet   //outlet
+//../input/cylinder2/fluid.stl           filename_input_fluid    //fluid
+//../input/cylinder2/solid.stl           filename_input_solid    //solid
+
+//../input/cylinder/inlet.stl           filename_input_inlet    //inlet
+//../input/cylinder/outlet.stl          filename_input_outlet   //outlet
+//../input/cylinder/fluid.stl           filename_input_fluid    //fluid
+//../input/cylinder/solid.stl           filename_input_solid    //solid
+

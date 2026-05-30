@@ -1,0 +1,2029 @@
+#include "sphinxsys.h"
+#include "surfaceMesh.hpp"
+#include "sph_parameters.hpp"
+
+#include <array>
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <fstream>
+#include <iomanip>
+#include <initializer_list>
+#include <iostream>
+#include <iterator>
+#include <limits>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+using namespace SPH;
+
+//==============================================================================
+// 说明：
+// 1) 本算例仍通过 sph_parameter.in 读取 fluid.stl / inlet.stl / outlet.stl 的文件路径和 lengthScale；
+//    其余燃烧室流体参数、入口速度、buffer 厚度、出口压力、计算时间均写在本文件 CaseParam 中。
+// 2) 当前是固体发动机燃烧室“计算流程验证版”：
+//      - fluid.stl 作为真实封闭流体域直接生成主流体粒子；
+//      - inlet.stl / outlet.stl 作为不封闭曲面边界；
+//      - 不再自动生成长方体流体域；只保留前端壁面薄层 solid particles。
+// 3) 入口为曲面 STL：逐粒子查询最近三角片，速度方向取局部内法向。
+// 4) 出口外侧设置自由压力 buffer；粒子越过出口 buffer 后移动到入口最外侧 storage 区。
+// 5) Pressure 作为表压/扰动压力；AbsolutePressure = Pressure + chamber_pressure_abs 仅用于输出显示。
+// 6) 输出字段：RegionTag, ControlLayerTag, IsInternalParticle, InletSignedDistance,
+//    OutletSignedDistance, InletNormalVelocity, OutletNormalVelocity, RecycleTag 等。
+//==============================================================================
+
+namespace CaseParam
+{
+    //==========================================================================
+    // 固体发动机燃烧室自动参数：本文件处于“计算流程验证”阶段。
+    // 物理背景按热燃气给定，但 WeaklyCompressibleFluid 中的 Pressure 仍作为表压/扰动压力使用。
+    // 绝对燃烧室压力只作为输出字段 AbsolutePressure = Pressure + chamber_pressure_abs。
+    //==========================================================================
+
+    // 典型固体发动机燃烧室热燃气参数；需要改变工况时只改这里。
+    Real chamber_pressure_abs = 5.0e6;       // Pa，燃烧室绝对压力背景值
+    Real chamber_temperature = 3300.0;       // K，燃气温度
+    Real gas_constant = 355.0;               // J/(kg*K)，燃气等效气体常数
+    Real heat_capacity_ratio = 1.20;         // gamma
+
+    // 当前验证目标：入口法向速度给定为 1 m/s。
+    // 后续若要改为真实燃面质量通量，可令 inlet_mass_flow_rate > 0。
+    Real fallback_mean_normal_speed = 1.0;   // m/s
+    Real inlet_mass_flow_rate = 0.0;         // kg/s；>0 时按 m_dot/(rho*A) 反算入口速度
+
+    // 由燃烧室参数自动得到初始密度、物理声速和估计黏度。
+    static inline Real gasDensity()
+    {
+        return chamber_pressure_abs / (gas_constant * chamber_temperature);
+    }
+
+    static inline Real physicalSoundSpeed()
+    {
+        return std::sqrt(heat_capacity_ratio * gas_constant * chamber_temperature);
+    }
+
+    static inline Real estimatedDynamicViscosity()
+    {
+        // 简化 Sutherland 估计，主要用于冷流/流程验证的量级设置。
+        const Real mu_ref = 1.716e-5;  // Pa*s, air at 273.15 K
+        const Real T_ref = 273.15;     // K
+        const Real S = 110.4;          // K
+        Real T = chamber_temperature;
+        return mu_ref * std::pow(T / T_ref, Real(1.5)) * (T_ref + S) / (T + S);
+    }
+
+    Real rho_f = gasDensity();
+    Real mu_f = estimatedDynamicViscosity();
+
+    // 表压/扰动压力。不要把 5 MPa 直接写入 Pressure，否则 WCSPH EOS 会造成不合理密度偏置。
+    Real initial_pressure = 0.0;                    // Pa，表压
+    Real outlet_pressure = 0.0;                     // Pa，出口表压
+    Real chamber_absolute_pressure_offset = chamber_pressure_abs;
+
+    // 数值声速设置。
+    // 流程验证阶段建议 false：c = max(10U, 20 m/s)，速度快很多；
+    // 若改为 true，将使用热燃气物理声速，时间步会非常小。
+    bool use_physical_sound_speed = false;
+    Real sound_speed_ratio = 10.0;
+    Real minimum_sound_speed = 20.0;
+    Real reference_velocity_for_dt = 5.0;
+
+    Real inlet_ramp_time = 2.0e-2;
+    Real end_time = 3.0e-1;
+    Real output_interval = 5.0e-3;
+
+    // 整体计算尺度约 2 m 时，80 通常能先跑通流程；太慢可降到 60，太粗再升到 100。
+    Real reference_resolution_divisor = 80.0;
+
+    // 当前流程验证工况：x 轴圆柱，侧壁入口，后端出口，前端为壁面。
+    // 这里只用于确定 SPHSystem 的搜索边界和前端壁面薄层范围，
+    // 主流体粒子不再由该 box 生成，而是由 fluid.stl 的真实封闭体生成。
+    bool use_axis_x_cylinder_support_box = true;
+    bool use_front_wall_only = true;
+
+    // 扩展层数，均以 dp 为单位。
+    Real general_box_margin_layers = 3.0;
+    Real inlet_extension_layers = 6.0;       // 入口外侧状态控制 buffer
+    Real inlet_storage_layers = 4.0;         // 入口最外侧回收粒子存储区
+    Real inlet_inner_control_layers = 2.0;   // 入口面内侧额外强制速度层
+    Real inlet_lateral_margin_layers = 2.0;
+
+    Real outlet_support_layers = 8.0;        // 出口外侧自由压力 buffer
+    Real outlet_inner_sample_layers = 3.0;   // 出口内侧压力采样层
+    Real outlet_recycle_extra_layers = 2.0;  // 出口 buffer 之后的回收判据附加厚度
+    Real outlet_lateral_margin_layers = 2.0;
+
+    Real wall_thickness_layers = 3.0;
+    Real box_confinement_epsilon_layers = 0.25;
+
+    int sorting_interval = 100;
+    int screen_output_interval = 20;
+}
+
+//==============================================================================
+// 基础几何工具
+//==============================================================================
+
+template <class Kernel, class Index>
+static inline std::pair<Vec3d, Vec3d>
+scaledBoundingBox(const SurfaceMesh<Kernel, Index> &mesh, Real scale)
+{
+    auto bbox = mesh.boundingBox();
+    Vec3d bmin(Real(bbox.first.x()), Real(bbox.first.y()), Real(bbox.first.z()));
+    Vec3d bmax(Real(bbox.second.x()), Real(bbox.second.y()), Real(bbox.second.z()));
+    bmin *= scale;
+    bmax *= scale;
+    return {bmin, bmax};
+}
+
+static inline Vecd safeNormalize(const Vecd &v, const Vecd &fallback = Vecd(1.0, 0.0, 0.0))
+{
+    Real n = v.norm();
+    return (n > TinyReal) ? v / n : fallback;
+}
+
+static inline Vecd componentMin(const Vecd &a, const Vecd &b)
+{
+    Vecd c;
+    for (int k = 0; k < Dimensions; ++k) c[k] = std::min(a[k], b[k]);
+    return c;
+}
+
+static inline Vecd componentMax(const Vecd &a, const Vecd &b)
+{
+    Vecd c;
+    for (int k = 0; k < Dimensions; ++k) c[k] = std::max(a[k], b[k]);
+    return c;
+}
+
+static inline bool insideBox(const Vecd &p, const Vecd &bmin, const Vecd &bmax)
+{
+    for (int k = 0; k < Dimensions; ++k)
+    {
+        if (p[k] < bmin[k] || p[k] > bmax[k]) return false;
+    }
+    return true;
+}
+
+
+//==============================================================================
+// 原始 fluid.stl 的真实封闭体判定：用于 ParaView 分类显示真实输入几何，而不是 bbox。
+// 注意：该类只用于输出标记，不参与入口/出口边界；因此不会再次成为主计算瓶颈。
+//==============================================================================
+
+class ClosedSTLVolumeIndicator
+{
+public:
+    struct Triangle
+    {
+        Vecd a, b, c;
+    };
+
+private:
+    std::vector<Triangle> triangles_;
+    Vecd bmin_, bmax_;
+    Real scale_;
+    Real bbox_diag_;
+    std::array<Vecd, 7> ray_dirs_;
+
+public:
+    ClosedSTLVolumeIndicator(const std::string &filename, Real scale)
+        : scale_(scale), bbox_diag_(1.0)
+    {
+        bool ok = loadBinarySTL(filename);
+        if (!ok) ok = loadAsciiSTL(filename);
+        if (!ok || triangles_.empty())
+            throw std::runtime_error("Failed to load original closed fluid STL for tagging: " + filename);
+
+        bmin_ = std::numeric_limits<Real>::max() * Vecd::Ones();
+        bmax_ = -std::numeric_limits<Real>::max() * Vecd::Ones();
+        for (const auto &tri : triangles_)
+        {
+            const Vecd verts[3] = {tri.a, tri.b, tri.c};
+            for (const auto &x : verts)
+            {
+                for (int k = 0; k < Dimensions; ++k)
+                {
+                    bmin_[k] = std::min(bmin_[k], x[k]);
+                    bmax_[k] = std::max(bmax_[k], x[k]);
+                }
+            }
+        }
+        bbox_diag_ = std::max((bmax_ - bmin_).norm(), Real(1.0));
+        Real eps = bbox_diag_ * Real(1.0e-9);
+        bmin_ -= eps * Vecd::Ones();
+        bmax_ += eps * Vecd::Ones();
+
+        // 多方向射线 + 交点去重。单一射线容易在三角片共享边/顶点处出现奇偶计数错误，
+        // 导致 ParaView 中 Threshold 后的原始流体形状被切碎或局部缺失。
+        ray_dirs_ = {
+            safeNormalize(Vecd( 1.000,  0.137,  0.271)),
+            safeNormalize(Vecd( 0.213,  1.000,  0.517)),
+            safeNormalize(Vecd( 0.347,  0.719,  1.000)),
+            safeNormalize(Vecd(-0.631,  0.229,  1.000)),
+            safeNormalize(Vecd( 0.411, -0.823,  1.000)),
+            safeNormalize(Vecd( 1.000, -0.379,  0.613)),
+            safeNormalize(Vecd(-0.257,  1.000, -0.541))
+        };
+
+        std::cout << "[OriginalFluidIndicator] triangles=" << triangles_.size()
+                  << ", bbox_min=(" << bmin_[0] << ", " << bmin_[1] << ", " << bmin_[2] << ")"
+                  << ", bbox_max=(" << bmax_[0] << ", " << bmax_[1] << ", " << bmax_[2] << ")"
+                  << ", robust_rays=" << ray_dirs_.size() << std::endl;
+    }
+
+    bool contains(const Vecd &p) const
+    {
+        if (!insideBox(p, bmin_, bmax_)) return false;
+
+        int inside_votes = 0;
+        int valid_votes = 0;
+        for (const Vecd &dir : ray_dirs_)
+        {
+            bool ok = false;
+            bool inside = containsByOneRay(p, dir, ok);
+            if (!ok) continue;
+            ++valid_votes;
+            if (inside) ++inside_votes;
+        }
+
+        if (valid_votes == 0) return false;
+        return inside_votes * 2 >= valid_votes;
+    }
+
+private:
+    bool containsByOneRay(const Vecd &p, const Vecd &dir, bool &ok) const
+    {
+        std::vector<Real> ts;
+        ts.reserve(64);
+        for (const auto &tri : triangles_)
+        {
+            Real t = 0.0;
+            if (rayTriangleIntersection(p, dir, tri, t))
+                ts.push_back(t);
+        }
+
+        ok = true;
+        if (ts.empty()) return false;
+
+        std::sort(ts.begin(), ts.end());
+        const Real merge_tol = bbox_diag_ * Real(1.0e-8);
+        int unique_count = 0;
+        Real last_t = -std::numeric_limits<Real>::max();
+        for (Real t : ts)
+        {
+            if (unique_count == 0 || std::fabs(t - last_t) > merge_tol)
+            {
+                ++unique_count;
+                last_t = t;
+            }
+        }
+        return (unique_count % 2) == 1;
+    }
+
+    static bool rayTriangleIntersection(const Vecd &orig, const Vecd &dir, const Triangle &tri, Real &t)
+    {
+        const Real eps = Real(1.0e-12);
+        Vecd edge1 = tri.b - tri.a;
+        Vecd edge2 = tri.c - tri.a;
+        Vecd h = dir.cross(edge2);
+        Real a = edge1.dot(h);
+        if (std::fabs(a) < eps) return false;
+
+        Real f = Real(1.0) / a;
+        Vecd s = orig - tri.a;
+        Real u = f * s.dot(h);
+        if (u < -eps || u > Real(1.0) + eps) return false;
+
+        Vecd q = s.cross(edge1);
+        Real v = f * dir.dot(q);
+        if (v < -eps || u + v > Real(1.0) + eps) return false;
+
+        t = f * edge2.dot(q);
+        return t > eps;
+    }
+
+    bool loadBinarySTL(const std::string &filename)
+    {
+        std::ifstream ifs(filename, std::ios::binary);
+        if (!ifs) return false;
+        char header[80] = {0};
+        ifs.read(header, 80);
+        if (!ifs) return false;
+        uint32_t tri_count = 0;
+        ifs.read(reinterpret_cast<char *>(&tri_count), sizeof(uint32_t));
+        if (!ifs) return false;
+        std::streampos expected = std::streampos(84) + std::streamoff(50) * std::streamoff(tri_count);
+        ifs.seekg(0, std::ios::end);
+        std::streampos actual = ifs.tellg();
+        if (actual != expected) return false;
+        ifs.seekg(84, std::ios::beg);
+        triangles_.clear(); triangles_.reserve(tri_count);
+        for (uint32_t i = 0; i < tri_count; ++i)
+        {
+            float n[3], v1[3], v2[3], v3[3];
+            uint16_t attr = 0;
+            ifs.read(reinterpret_cast<char *>(n), sizeof(float) * 3);
+            ifs.read(reinterpret_cast<char *>(v1), sizeof(float) * 3);
+            ifs.read(reinterpret_cast<char *>(v2), sizeof(float) * 3);
+            ifs.read(reinterpret_cast<char *>(v3), sizeof(float) * 3);
+            ifs.read(reinterpret_cast<char *>(&attr), sizeof(uint16_t));
+            if (!ifs) return false;
+            Triangle tri;
+            tri.a = scale_ * Vecd(Real(v1[0]), Real(v1[1]), Real(v1[2]));
+            tri.b = scale_ * Vecd(Real(v2[0]), Real(v2[1]), Real(v2[2]));
+            tri.c = scale_ * Vecd(Real(v3[0]), Real(v3[1]), Real(v3[2]));
+            triangles_.push_back(tri);
+        }
+        return true;
+    }
+
+    bool loadAsciiSTL(const std::string &filename)
+    {
+        std::ifstream ifs(filename);
+        if (!ifs) return false;
+        triangles_.clear();
+        std::string line;
+        std::vector<Vecd> vertices;
+        vertices.reserve(3);
+        while (std::getline(ifs, line))
+        {
+            std::stringstream ss(line);
+            std::string key;
+            ss >> key;
+            if (key == "facet")
+            {
+                vertices.clear();
+            }
+            else if (key == "vertex")
+            {
+                Real x, y, z;
+                ss >> x >> y >> z;
+                vertices.push_back(scale_ * Vecd(x, y, z));
+            }
+            else if (key == "endfacet")
+            {
+                if (vertices.size() == 3)
+                {
+                    triangles_.push_back({vertices[0], vertices[1], vertices[2]});
+                }
+                vertices.clear();
+            }
+        }
+        return !triangles_.empty();
+    }
+};
+
+//==============================================================================
+// 写 ASCII STL slab，用于自动生成前端壁面薄层；不再生成长方体流体域。
+//==============================================================================
+
+struct TriOut
+{
+    Vecd a, b, c;
+};
+
+static inline Vecd triangleNormal(const Vecd &a, const Vecd &b, const Vecd &c)
+{
+    return safeNormalize((b - a).cross(c - a), Vecd(1.0, 0.0, 0.0));
+}
+
+static void addBoxTriangles(const Vecd &bmin, const Vecd &bmax, std::vector<TriOut> &tris)
+{
+    Vecd p000(bmin[0], bmin[1], bmin[2]);
+    Vecd p100(bmax[0], bmin[1], bmin[2]);
+    Vecd p010(bmin[0], bmax[1], bmin[2]);
+    Vecd p110(bmax[0], bmax[1], bmin[2]);
+    Vecd p001(bmin[0], bmin[1], bmax[2]);
+    Vecd p101(bmax[0], bmin[1], bmax[2]);
+    Vecd p011(bmin[0], bmax[1], bmax[2]);
+    Vecd p111(bmax[0], bmax[1], bmax[2]);
+
+    auto add = [&](const Vecd &a, const Vecd &b, const Vecd &c) { tris.push_back({a, b, c}); };
+
+    // x-min
+    add(p000, p001, p011); add(p000, p011, p010);
+    // x-max
+    add(p100, p110, p111); add(p100, p111, p101);
+    // y-min
+    add(p000, p100, p101); add(p000, p101, p001);
+    // y-max
+    add(p010, p011, p111); add(p010, p111, p110);
+    // z-min
+    add(p000, p010, p110); add(p000, p110, p100);
+    // z-max
+    add(p001, p101, p111); add(p001, p111, p011);
+}
+
+static void writeAsciiSTL(const std::string &filename, const std::string &solid_name, const std::vector<TriOut> &tris)
+{
+    std::ofstream ofs(filename);
+    if (!ofs) throw std::runtime_error("Cannot write STL file: " + filename);
+
+    ofs << std::scientific << std::setprecision(9);
+    ofs << "solid " << solid_name << "\n";
+    for (const auto &t : tris)
+    {
+        Vecd n = triangleNormal(t.a, t.b, t.c);
+        ofs << "  facet normal " << n[0] << " " << n[1] << " " << n[2] << "\n";
+        ofs << "    outer loop\n";
+        ofs << "      vertex " << t.a[0] << " " << t.a[1] << " " << t.a[2] << "\n";
+        ofs << "      vertex " << t.b[0] << " " << t.b[1] << " " << t.b[2] << "\n";
+        ofs << "      vertex " << t.c[0] << " " << t.c[1] << " " << t.c[2] << "\n";
+        ofs << "    endloop\n";
+        ofs << "  endfacet\n";
+    }
+    ofs << "endsolid " << solid_name << "\n";
+}
+
+static void writeBoxSTL(const std::string &filename, const Vecd &bmin, const Vecd &bmax)
+{
+    std::vector<TriOut> tris;
+    addBoxTriangles(bmin, bmax, tris);
+    writeAsciiSTL(filename, "box", tris);
+}
+
+static void writeWallShellSTL(const std::string &filename, const Vecd &inner_min, const Vecd &inner_max, Real thickness)
+{
+    std::vector<TriOut> tris;
+
+    Vecd outer_min = inner_min - thickness * Vecd::Ones();
+    Vecd outer_max = inner_max + thickness * Vecd::Ones();
+
+    // 六个闭合 slab；角部重叠可以接受，用于生成壁面实体粒子。
+    Vecd bmin, bmax;
+
+    // x-min slab
+    bmin = Vecd(outer_min[0], outer_min[1], outer_min[2]);
+    bmax = Vecd(inner_min[0], outer_max[1], outer_max[2]);
+    addBoxTriangles(bmin, bmax, tris);
+    // x-max slab
+    bmin = Vecd(inner_max[0], outer_min[1], outer_min[2]);
+    bmax = Vecd(outer_max[0], outer_max[1], outer_max[2]);
+    addBoxTriangles(bmin, bmax, tris);
+    // y-min slab
+    bmin = Vecd(inner_min[0], outer_min[1], outer_min[2]);
+    bmax = Vecd(inner_max[0], inner_min[1], outer_max[2]);
+    addBoxTriangles(bmin, bmax, tris);
+    // y-max slab
+    bmin = Vecd(inner_min[0], inner_max[1], outer_min[2]);
+    bmax = Vecd(inner_max[0], outer_max[1], outer_max[2]);
+    addBoxTriangles(bmin, bmax, tris);
+    // z-min slab
+    bmin = Vecd(inner_min[0], inner_min[1], outer_min[2]);
+    bmax = Vecd(inner_max[0], inner_max[1], inner_min[2]);
+    addBoxTriangles(bmin, bmax, tris);
+    // z-max slab
+    bmin = Vecd(inner_min[0], inner_min[1], inner_max[2]);
+    bmax = Vecd(inner_max[0], inner_max[1], outer_max[2]);
+    addBoxTriangles(bmin, bmax, tris);
+
+    writeAsciiSTL(filename, "box_wall_shell", tris);
+}
+
+
+// 生成圆柱前端壁面薄层，而不是矩形 slab。
+// 当前验证算例为 x 轴圆柱：front_x 为燃烧室前端壁面位置，薄层位于 [front_x-thickness, front_x]。
+// 这样 ParaView 中 solid wall 不再显示为方形板，fluid-wall contact 也不再包含圆柱外角部无效壁面粒子。
+static void writeFrontWallDiskSTL(const std::string &filename,
+                                  Real front_x,
+                                  const Vecd &original_min,
+                                  const Vecd &original_max,
+                                  Real thickness,
+                                  Real radial_padding,
+                                  int segments = 96)
+{
+    std::vector<TriOut> tris;
+    segments = std::max(segments, 24);
+
+    const Real x0 = front_x - thickness;
+    const Real x1 = front_x;
+    const Real cy = Real(0.5) * (original_min[1] + original_max[1]);
+    const Real cz = Real(0.5) * (original_min[2] + original_max[2]);
+    const Real ry = Real(0.5) * (original_max[1] - original_min[1]);
+    const Real rz = Real(0.5) * (original_max[2] - original_min[2]);
+    const Real radius = SMIN(ry, rz) + radial_padding;
+
+    Vecd c0(x0, cy, cz);
+    Vecd c1(x1, cy, cz);
+
+    for (int i = 0; i < segments; ++i)
+    {
+        const Real a0 = Real(2.0) * Pi * Real(i) / Real(segments);
+        const Real a1 = Real(2.0) * Pi * Real(i + 1) / Real(segments);
+
+        Vecd p00(x0, cy + radius * std::cos(a0), cz + radius * std::sin(a0));
+        Vecd p01(x0, cy + radius * std::cos(a1), cz + radius * std::sin(a1));
+        Vecd p10(x1, cy + radius * std::cos(a0), cz + radius * std::sin(a0));
+        Vecd p11(x1, cy + radius * std::cos(a1), cz + radius * std::sin(a1));
+
+        // 圆柱侧壁
+        tris.push_back({p00, p01, p11});
+        tris.push_back({p00, p11, p10});
+
+        // x0 端盖，外法向约为 -x
+        tris.push_back({c0, p01, p00});
+
+        // x1 端盖，外法向约为 +x
+        tris.push_back({c1, p10, p11});
+    }
+
+    writeAsciiSTL(filename, "front_wall_disk_slab", tris);
+}
+
+// 只生成前端壁面薄层，而不是生成完整长方体外壳。
+// 对当前验证算例：圆柱轴线沿 x，前端 x = original_min[0] 为壁面；
+// 侧壁为入口，后端为出口，因此无需在侧面和出口外生成大量壁面粒子。
+static void writeFrontWallSlabSTL(const std::string &filename,
+                                  Real front_x,
+                                  const Vecd &original_min,
+                                  const Vecd &original_max,
+                                  Real thickness,
+                                  Real lateral_padding)
+{
+    std::vector<TriOut> tris;
+    Vecd bmin(front_x - thickness,
+              original_min[1] - lateral_padding,
+              original_min[2] - lateral_padding);
+    Vecd bmax(front_x,
+              original_max[1] + lateral_padding,
+              original_max[2] + lateral_padding);
+    addBoxTriangles(bmin, bmax, tris);
+    writeAsciiSTL(filename, "front_wall_slab", tris);
+}
+
+//==============================================================================
+// 曲面 STL 入口/出口查询：
+// 1) 对每个三角片按 fluid_bulk_reference 自动统一“指向流体域内部”的法向；
+// 2) query(position) 返回最近三角片、最近点、局部内法向、有符号内向距离；
+// 3) 支持入口回收粒子按面积在入口曲面上确定性采样。
+//==============================================================================
+
+class CurvedSurfaceFromSTL
+{
+public:
+    struct Triangle
+    {
+        Vecd a, b, c;
+        Vecd inward_normal;
+        Vecd centroid;
+        Vecd bmin, bmax;
+        Real area;
+        Real cumulative_area;
+    };
+
+    struct Query
+    {
+        Real signed_inward_distance;
+        Real distance_to_surface;
+        bool inside_lateral_extent;
+        Vecd inward_normal;
+        Vecd closest_point;
+        size_t triangle_index;
+    };
+
+    struct SamplePoint
+    {
+        Vecd point;
+        Vecd inward_normal;
+    };
+
+private:
+    std::vector<Triangle> triangles_;
+    Vecd reference_point_;
+    Real scale_;
+    Real max_query_distance_;
+    Vecd center_;
+    Vecd mean_inward_normal_;
+    Real area_;
+    Vecd bmin_, bmax_;
+    Real cell_size_;
+    Vecd grid_min_, grid_max_;
+    std::array<int, 3> grid_dims_;
+    std::vector<std::vector<size_t>> cell_triangle_indices_;
+
+public:
+    CurvedSurfaceFromSTL(const std::string &filename,
+                         Real scale,
+                         const Vecd &reference_point,
+                         Real max_query_distance)
+        : reference_point_(reference_point),
+          scale_(scale),
+          max_query_distance_(max_query_distance),
+          center_(Vecd::Zero()),
+          mean_inward_normal_(Vecd(1.0, 0.0, 0.0)),
+          area_(0.0),
+          cell_size_(1.0),
+          grid_dims_{{1, 1, 1}}
+    {
+        bool ok = loadBinarySTL(filename);
+        if (!ok) ok = loadAsciiSTL(filename);
+        if (!ok || triangles_.empty()) throw std::runtime_error("Failed to load curved STL surface: " + filename);
+        buildGeometry();
+    }
+
+    Query query(const Vecd &position) const
+    {
+        Query q;
+        q.signed_inward_distance = mean_inward_normal_.dot(position - center_);
+        q.distance_to_surface = std::abs(q.signed_inward_distance);
+        q.inside_lateral_extent = false;
+        q.inward_normal = mean_inward_normal_;
+        q.closest_point = center_;
+        q.triangle_index = 0;
+
+        // 一级筛选：粒子远离入口/出口曲面的扩展包围盒时，直接返回。
+        // 这一步可避免绝大部分主流体粒子每个时间步遍历 STL 三角片。
+        if (!insideBox(position, bmin_, bmax_))
+            return q;
+
+        int ix = static_cast<int>(std::floor((position[0] - grid_min_[0]) / cell_size_));
+        int iy = static_cast<int>(std::floor((position[1] - grid_min_[1]) / cell_size_));
+        int iz = static_cast<int>(std::floor((position[2] - grid_min_[2]) / cell_size_));
+        if (ix < 0 || iy < 0 || iz < 0 ||
+            ix >= grid_dims_[0] || iy >= grid_dims_[1] || iz >= grid_dims_[2])
+            return q;
+
+        size_t cid = cellIndex(ix, iy, iz);
+        if (cid >= cell_triangle_indices_.size() || cell_triangle_indices_[cid].empty())
+            return q;
+
+        Real best_d2 = std::numeric_limits<Real>::max();
+        const auto &candidates = cell_triangle_indices_[cid];
+        for (size_t local = 0; local < candidates.size(); ++local)
+        {
+            size_t k = candidates[local];
+            const auto &tri = triangles_[k];
+            Vecd cp = closestPointOnTriangle(position, tri.a, tri.b, tri.c);
+            Real d2 = (position - cp).squaredNorm();
+            if (d2 < best_d2)
+            {
+                best_d2 = d2;
+                q.closest_point = cp;
+                q.inward_normal = tri.inward_normal;
+                q.triangle_index = k;
+            }
+        }
+
+        if (best_d2 == std::numeric_limits<Real>::max()) return q;
+
+        q.distance_to_surface = std::sqrt(std::max(best_d2, Real(0.0)));
+        q.signed_inward_distance = q.inward_normal.dot(position - q.closest_point);
+        q.inside_lateral_extent = q.distance_to_surface <= max_query_distance_;
+        return q;
+    }
+
+    SamplePoint samplePointByIndex(size_t particle_index, size_t recycle_count) const
+    {
+        Real r_area = unitHash(particle_index, recycle_count, 17);
+        Real target = r_area * area_;
+        auto it = std::lower_bound(triangles_.begin(), triangles_.end(), target,
+                                   [](const Triangle &tri, Real value)
+                                   { return tri.cumulative_area < value; });
+        if (it == triangles_.end()) it = std::prev(triangles_.end());
+        const Triangle &tri = *it;
+
+        Real r1 = unitHash(particle_index, recycle_count, 29);
+        Real r2 = unitHash(particle_index, recycle_count, 43);
+        Real sr1 = std::sqrt(r1);
+        Real w0 = Real(1.0) - sr1;
+        Real w1 = sr1 * (Real(1.0) - r2);
+        Real w2 = sr1 * r2;
+
+        SamplePoint sp;
+        sp.point = w0 * tri.a + w1 * tri.b + w2 * tri.c;
+        sp.inward_normal = tri.inward_normal;
+        return sp;
+    }
+
+    const Vecd &center() const { return center_; }
+    const Vecd &inwardNormal() const { return mean_inward_normal_; }
+    Real totalArea() const { return area_; }
+    Real maxPlanarityError() const { return 0.0; }
+    size_t triangleCount() const { return triangles_.size(); }
+    Real maxQueryDistance() const { return max_query_distance_; }
+    const Vecd &bboxMin() const { return bmin_; }
+    const Vecd &bboxMax() const { return bmax_; }
+
+private:
+    void buildGeometry()
+    {
+        area_ = 0.0;
+        center_ = Vecd::Zero();
+        mean_inward_normal_ = Vecd::Zero();
+        bmin_ = std::numeric_limits<Real>::max() * Vecd::Ones();
+        bmax_ = -std::numeric_limits<Real>::max() * Vecd::Ones();
+
+        for (auto &tri : triangles_)
+        {
+            Vecd geom = (tri.b - tri.a).cross(tri.c - tri.a);
+            tri.area = Real(0.5) * geom.norm();
+            tri.centroid = (tri.a + tri.b + tri.c) / Real(3.0);
+            tri.bmin = componentMin(componentMin(tri.a, tri.b), tri.c);
+            tri.bmax = componentMax(componentMax(tri.a, tri.b), tri.c);
+            if (tri.area <= TinyReal) continue;
+
+            Vecd n = safeNormalize(geom, Vecd(1.0, 0.0, 0.0));
+            if (n.dot(reference_point_ - tri.centroid) < Real(0.0)) n = -n;
+            tri.inward_normal = n;
+
+            area_ += tri.area;
+            center_ += tri.area * tri.centroid;
+            mean_inward_normal_ += tri.area * tri.inward_normal;
+
+            const Vecd verts[3] = {tri.a, tri.b, tri.c};
+            for (const auto &x : verts)
+            {
+                for (int k = 0; k < Dimensions; ++k)
+                {
+                    bmin_[k] = std::min(bmin_[k], x[k]);
+                    bmax_[k] = std::max(bmax_[k], x[k]);
+                }
+            }
+        }
+
+        if (area_ <= TinyReal) throw std::runtime_error("Curved STL surface area is zero.");
+        center_ /= area_;
+        mean_inward_normal_ = safeNormalize(mean_inward_normal_, Vecd(1.0, 0.0, 0.0));
+
+        Real eps = max_query_distance_ + Real(1.0e-8) * std::max((bmax_ - bmin_).norm(), Real(1.0));
+        bmin_ -= eps * Vecd::Ones();
+        bmax_ += eps * Vecd::Ones();
+
+        Real accumulated = 0.0;
+        for (auto &tri : triangles_)
+        {
+            accumulated += tri.area;
+            tri.cumulative_area = accumulated;
+        }
+        if (!triangles_.empty()) triangles_.back().cumulative_area = area_;
+
+        buildAccelerationGrid();
+    }
+
+    void buildAccelerationGrid()
+    {
+        grid_min_ = bmin_;
+        grid_max_ = bmax_;
+        Real diag = std::max((grid_max_ - grid_min_).norm(), Real(1.0e-8));
+        cell_size_ = std::max(max_query_distance_, diag / Real(64.0));
+        cell_size_ = std::max(cell_size_, Real(1.0e-8));
+
+        for (int k = 0; k < 3; ++k)
+        {
+            grid_dims_[k] = std::max(1, static_cast<int>(std::ceil((grid_max_[k] - grid_min_[k]) / cell_size_)));
+            grid_dims_[k] = std::min(grid_dims_[k], 256);
+        }
+
+        cell_size_ = std::max({(grid_max_[0] - grid_min_[0]) / Real(grid_dims_[0]),
+                               (grid_max_[1] - grid_min_[1]) / Real(grid_dims_[1]),
+                               (grid_max_[2] - grid_min_[2]) / Real(grid_dims_[2]),
+                               Real(1.0e-8)});
+
+        size_t ncell = static_cast<size_t>(grid_dims_[0]) *
+                       static_cast<size_t>(grid_dims_[1]) *
+                       static_cast<size_t>(grid_dims_[2]);
+        cell_triangle_indices_.clear();
+        cell_triangle_indices_.resize(ncell);
+
+        for (size_t ti = 0; ti < triangles_.size(); ++ti)
+        {
+            const Triangle &tri = triangles_[ti];
+            Vecd tbmin = tri.bmin - max_query_distance_ * Vecd::Ones();
+            Vecd tbmax = tri.bmax + max_query_distance_ * Vecd::Ones();
+            int i0 = clampCellIndex(0, static_cast<int>(std::floor((tbmin[0] - grid_min_[0]) / cell_size_)));
+            int j0 = clampCellIndex(1, static_cast<int>(std::floor((tbmin[1] - grid_min_[1]) / cell_size_)));
+            int k0 = clampCellIndex(2, static_cast<int>(std::floor((tbmin[2] - grid_min_[2]) / cell_size_)));
+            int i1 = clampCellIndex(0, static_cast<int>(std::floor((tbmax[0] - grid_min_[0]) / cell_size_)));
+            int j1 = clampCellIndex(1, static_cast<int>(std::floor((tbmax[1] - grid_min_[1]) / cell_size_)));
+            int k1 = clampCellIndex(2, static_cast<int>(std::floor((tbmax[2] - grid_min_[2]) / cell_size_)));
+
+            for (int i = i0; i <= i1; ++i)
+                for (int j = j0; j <= j1; ++j)
+                    for (int k = k0; k <= k1; ++k)
+                        cell_triangle_indices_[cellIndex(i, j, k)].push_back(ti);
+        }
+
+        size_t filled = 0, refs = 0;
+        for (const auto &v : cell_triangle_indices_)
+        {
+            if (!v.empty()) ++filled;
+            refs += v.size();
+        }
+        std::cout << "[CurvedSurfaceAccel] cells=(" << grid_dims_[0] << ", "
+                  << grid_dims_[1] << ", " << grid_dims_[2] << ")"
+                  << ", cell_size=" << cell_size_
+                  << ", filled_cells=" << filled
+                  << ", triangle_refs=" << refs << std::endl;
+    }
+
+    int clampCellIndex(int axis, int value) const
+    {
+        return std::max(0, std::min(grid_dims_[axis] - 1, value));
+    }
+
+    size_t cellIndex(int i, int j, int k) const
+    {
+        return (static_cast<size_t>(i) * static_cast<size_t>(grid_dims_[1])
+                + static_cast<size_t>(j)) * static_cast<size_t>(grid_dims_[2])
+                + static_cast<size_t>(k);
+    }
+
+    static Vecd closestPointOnTriangle(const Vecd &p, const Vecd &a, const Vecd &b, const Vecd &c)
+    {
+        // Ericson, Real-Time Collision Detection, closest point on triangle.
+        Vecd ab = b - a;
+        Vecd ac = c - a;
+        Vecd ap = p - a;
+        Real d1 = ab.dot(ap);
+        Real d2 = ac.dot(ap);
+        if (d1 <= Real(0.0) && d2 <= Real(0.0)) return a;
+
+        Vecd bp = p - b;
+        Real d3 = ab.dot(bp);
+        Real d4 = ac.dot(bp);
+        if (d3 >= Real(0.0) && d4 <= d3) return b;
+
+        Real vc = d1 * d4 - d3 * d2;
+        if (vc <= Real(0.0) && d1 >= Real(0.0) && d3 <= Real(0.0))
+        {
+            Real v = d1 / (d1 - d3);
+            return a + v * ab;
+        }
+
+        Vecd cp = p - c;
+        Real d5 = ab.dot(cp);
+        Real d6 = ac.dot(cp);
+        if (d6 >= Real(0.0) && d5 <= d6) return c;
+
+        Real vb = d5 * d2 - d1 * d6;
+        if (vb <= Real(0.0) && d2 >= Real(0.0) && d6 <= Real(0.0))
+        {
+            Real w = d2 / (d2 - d6);
+            return a + w * ac;
+        }
+
+        Real va = d3 * d6 - d5 * d4;
+        if (va <= Real(0.0) && (d4 - d3) >= Real(0.0) && (d5 - d6) >= Real(0.0))
+        {
+            Real w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+            return b + w * (c - b);
+        }
+
+        Real denom = Real(1.0) / (va + vb + vc);
+        Real v = vb * denom;
+        Real w = vc * denom;
+        return a + ab * v + ac * w;
+    }
+
+    static uint64_t splitmix64(uint64_t x)
+    {
+        x += 0x9e3779b97f4a7c15ULL;
+        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+        return x ^ (x >> 31);
+    }
+
+    static Real unitHash(size_t i, size_t j, uint64_t salt)
+    {
+        uint64_t x = static_cast<uint64_t>(i + 1) * 0x9e3779b97f4a7c15ULL;
+        x ^= static_cast<uint64_t>(j + 1) * 0xbf58476d1ce4e5b9ULL;
+        x ^= salt * 0x94d049bb133111ebULL;
+        uint64_t h = splitmix64(x);
+        return Real((h >> 11) * (1.0 / 9007199254740992.0));
+    }
+
+    bool loadBinarySTL(const std::string &filename)
+    {
+        std::ifstream ifs(filename, std::ios::binary);
+        if (!ifs) return false;
+        char header[80] = {0};
+        ifs.read(header, 80);
+        if (!ifs) return false;
+        uint32_t tri_count = 0;
+        ifs.read(reinterpret_cast<char *>(&tri_count), sizeof(uint32_t));
+        if (!ifs) return false;
+        std::streampos expected = std::streampos(84) + std::streamoff(50) * std::streamoff(tri_count);
+        ifs.seekg(0, std::ios::end);
+        std::streampos actual = ifs.tellg();
+        if (actual != expected) return false;
+        ifs.seekg(84, std::ios::beg);
+        triangles_.clear(); triangles_.reserve(tri_count);
+        for (uint32_t i = 0; i < tri_count; ++i)
+        {
+            float n[3], v1[3], v2[3], v3[3];
+            uint16_t attr = 0;
+            ifs.read(reinterpret_cast<char *>(n), sizeof(float) * 3);
+            ifs.read(reinterpret_cast<char *>(v1), sizeof(float) * 3);
+            ifs.read(reinterpret_cast<char *>(v2), sizeof(float) * 3);
+            ifs.read(reinterpret_cast<char *>(v3), sizeof(float) * 3);
+            ifs.read(reinterpret_cast<char *>(&attr), sizeof(uint16_t));
+            if (!ifs) return false;
+            Triangle tri;
+            tri.a = scale_ * Vecd(Real(v1[0]), Real(v1[1]), Real(v1[2]));
+            tri.b = scale_ * Vecd(Real(v2[0]), Real(v2[1]), Real(v2[2]));
+            tri.c = scale_ * Vecd(Real(v3[0]), Real(v3[1]), Real(v3[2]));
+            tri.inward_normal = Vecd::Zero();
+            tri.centroid = Vecd::Zero();
+            tri.area = 0.0;
+            tri.cumulative_area = 0.0;
+            triangles_.push_back(tri);
+        }
+        return true;
+    }
+
+    bool loadAsciiSTL(const std::string &filename)
+    {
+        std::ifstream ifs(filename);
+        if (!ifs) return false;
+        triangles_.clear();
+        std::string line;
+        std::vector<Vecd> vertices;
+        vertices.reserve(3);
+        while (std::getline(ifs, line))
+        {
+            std::stringstream ss(line);
+            std::string key;
+            ss >> key;
+            if (key == "facet")
+            {
+                vertices.clear();
+            }
+            else if (key == "vertex")
+            {
+                Real x, y, z;
+                ss >> x >> y >> z;
+                vertices.push_back(scale_ * Vecd(x, y, z));
+            }
+            else if (key == "endfacet")
+            {
+                if (vertices.size() == 3)
+                {
+                    Triangle tri;
+                    tri.a = vertices[0];
+                    tri.b = vertices[1];
+                    tri.c = vertices[2];
+                    tri.inward_normal = Vecd::Zero();
+                    tri.centroid = Vecd::Zero();
+                    tri.area = 0.0;
+                    tri.cumulative_area = 0.0;
+                    triangles_.push_back(tri);
+                }
+                vertices.clear();
+            }
+        }
+        return !triangles_.empty();
+    }
+};
+
+//==============================================================================
+// STL shape wrapper
+//==============================================================================
+
+class StlClosedVolumeShape : public ComplexShape
+{
+public:
+    explicit StlClosedVolumeShape(const std::string &shape_name, const std::string &filename, Real scale = 1.0)
+        : ComplexShape(shape_name)
+    {
+        Vecd translation = Vecd::Zero();
+        add<TriangleMeshShapeSTL>(filename, translation, scale);
+    }
+};
+
+//==============================================================================
+// 初始压力密度
+//==============================================================================
+
+class UniformInitialPressureField
+{
+private:
+    BaseParticles &particles_;
+    Real *rho_;
+    Real *p_;
+    Real rho_ref_;
+    Real c_ref_;
+    Real p_init_;
+
+public:
+    UniformInitialPressureField(FluidBody &fluid_body, Real rho_ref, Real c_ref, Real p_init)
+        : particles_(fluid_body.getBaseParticles()),
+          rho_(particles_.getVariableDataByName<Real>("Density")),
+          p_(particles_.getVariableDataByName<Real>("Pressure")),
+          rho_ref_(rho_ref), c_ref_(c_ref), p_init_(p_init) {}
+
+    void exec()
+    {
+        const size_t total = particles_.TotalRealParticles();
+        const Real rho_init = rho_ref_ + p_init_ / (c_ref_ * c_ref_);
+        for (size_t i = 0; i < total; ++i)
+        {
+            rho_[i] = rho_init;
+            p_[i] = p_init_;
+        }
+    }
+};
+
+//==============================================================================
+// 输出绝对压力：SPHinXsys 中 Pressure 保持为表压/扰动压力，AbsolutePressure 用于 ParaView 后处理。
+//==============================================================================
+
+class AbsolutePressureOutputField
+{
+private:
+    BaseParticles &particles_;
+    Real *p_;
+    Real *p_abs_;
+    Real offset_;
+
+public:
+    AbsolutePressureOutputField(FluidBody &fluid_body, Real absolute_pressure_offset)
+        : particles_(fluid_body.getBaseParticles()),
+          p_(particles_.getVariableDataByName<Real>("Pressure")),
+          offset_(absolute_pressure_offset)
+    {
+        particles_.registerStateVariable<Real>("AbsolutePressure");
+        p_abs_ = particles_.getVariableDataByName<Real>("AbsolutePressure");
+    }
+
+    void exec()
+    {
+        const size_t total = particles_.TotalRealParticles();
+        for (size_t i = 0; i < total; ++i)
+            p_abs_[i] = p_[i] + offset_;
+    }
+};
+
+//==============================================================================
+// 曲面边界诊断字段：便于在 ParaView 检查入口法向、出口越界和回收逻辑。
+//==============================================================================
+
+class CurvedBoundaryFieldOutput
+{
+private:
+    BaseParticles &particles_;
+    Vecd *pos_;
+    Vecd *vel_;
+    Real *inlet_signed_distance_;
+    Real *outlet_signed_distance_;
+    Real *inlet_normal_velocity_;
+    Real *outlet_normal_velocity_;
+    CurvedSurfaceFromSTL &inlet_;
+    CurvedSurfaceFromSTL &outlet_;
+
+public:
+    CurvedBoundaryFieldOutput(FluidBody &fluid_body,
+                              CurvedSurfaceFromSTL &inlet,
+                              CurvedSurfaceFromSTL &outlet)
+        : particles_(fluid_body.getBaseParticles()),
+          pos_(particles_.ParticlePositions()),
+          vel_(particles_.getVariableDataByName<Vecd>("Velocity")),
+          inlet_(inlet), outlet_(outlet)
+    {
+        particles_.registerStateVariable<Real>("InletSignedDistance");
+        particles_.registerStateVariable<Real>("OutletSignedDistance");
+        particles_.registerStateVariable<Real>("InletNormalVelocity");
+        particles_.registerStateVariable<Real>("OutletNormalVelocity");
+        inlet_signed_distance_ = particles_.getVariableDataByName<Real>("InletSignedDistance");
+        outlet_signed_distance_ = particles_.getVariableDataByName<Real>("OutletSignedDistance");
+        inlet_normal_velocity_ = particles_.getVariableDataByName<Real>("InletNormalVelocity");
+        outlet_normal_velocity_ = particles_.getVariableDataByName<Real>("OutletNormalVelocity");
+    }
+
+    void exec()
+    {
+        const size_t total = particles_.TotalRealParticles();
+        for (size_t i = 0; i < total; ++i)
+        {
+            auto qi = inlet_.query(pos_[i]);
+            auto qo = outlet_.query(pos_[i]);
+            inlet_signed_distance_[i] = qi.signed_inward_distance;
+            outlet_signed_distance_[i] = qo.signed_inward_distance;
+            inlet_normal_velocity_[i] = vel_[i].dot(qi.inward_normal);
+            outlet_normal_velocity_[i] = vel_[i].dot(-qo.inward_normal);
+        }
+    }
+};
+
+//==============================================================================
+// 区域标记：输出到 VTP，ParaView 可 Threshold/Calculator 选择。
+// 重要修正：IsInternalParticle 不再用 fluid.stl 的 bbox，而是用原始 fluid.stl 的真实封闭体判断。
+//==============================================================================
+
+class RegionTagging
+{
+private:
+    BaseParticles &particles_;
+    Vecd *pos_;
+    Real *region_tag_;
+    Real *control_layer_tag_;
+    Real *is_internal_;
+    Real *inside_original_bbox_;
+    Real *original_cylinder_radial_ratio_;
+
+    Vecd original_min_, original_max_;
+    Vecd box_min_, box_max_;
+    Vecd cylinder_center_;
+    Real cylinder_radius_;
+    Real cylinder_radius_with_margin_;
+    Real particle_spacing_;
+
+    CurvedSurfaceFromSTL &inlet_;
+    CurvedSurfaceFromSTL &outlet_;
+    Real inlet_outer_thickness_, inlet_inner_thickness_;
+    Real outlet_outer_thickness_, outlet_inner_thickness_;
+    Real front_layer_thickness_;
+
+public:
+    RegionTagging(FluidBody &fluid_body,
+                  const Vecd &original_min, const Vecd &original_max,
+                  const Vecd &box_min, const Vecd &box_max,
+                  CurvedSurfaceFromSTL &inlet, CurvedSurfaceFromSTL &outlet,
+                  Real inlet_outer_thickness, Real inlet_inner_thickness,
+                  Real outlet_outer_thickness, Real outlet_inner_thickness,
+                  Real front_layer_thickness,
+                  Real particle_spacing)
+        : particles_(fluid_body.getBaseParticles()),
+          pos_(particles_.ParticlePositions()),
+          original_min_(original_min), original_max_(original_max),
+          box_min_(box_min), box_max_(box_max),
+          particle_spacing_(particle_spacing),
+          inlet_(inlet), outlet_(outlet),
+          inlet_outer_thickness_(inlet_outer_thickness), inlet_inner_thickness_(inlet_inner_thickness),
+          outlet_outer_thickness_(outlet_outer_thickness), outlet_inner_thickness_(outlet_inner_thickness),
+          front_layer_thickness_(front_layer_thickness)
+    {
+        // 当前验证模型是 x 方向圆柱：前端面取 x_min，后端沿 +x。
+        // 不再用 STL 射线法判断“点是否在原始 fluid.stl 内部”，因为复杂/非流形 STL
+        // 很容易把圆柱误判成 bbox。这里直接由 fluid.stl 的 bbox 反推解析圆柱：
+        //   x in [xmin, xmax]
+        //   (y-yc)^2 + (z-zc)^2 <= R^2
+        cylinder_center_ = Real(0.5) * (original_min_ + original_max_);
+        Real ry = Real(0.5) * (original_max_[1] - original_min_[1]);
+        Real rz = Real(0.5) * (original_max_[2] - original_min_[2]);
+        cylinder_radius_ = SMIN(ry, rz);
+        cylinder_radius_with_margin_ = cylinder_radius_ + Real(0.25) * particle_spacing_;
+
+        // ParaView 对 Real 标量的 Threshold 更稳定；筛选时仍然使用 1~1、2~2、3~3。
+        particles_.registerStateVariable<Real>("RegionTag");
+        particles_.registerStateVariable<Real>("ControlLayerTag");
+        particles_.registerStateVariable<Real>("IsInternalParticle");
+        particles_.registerStateVariable<Real>("InsideOriginalBBox");
+        particles_.registerStateVariable<Real>("OriginalCylinderRadialRatio");
+
+        region_tag_ = particles_.getVariableDataByName<Real>("RegionTag");
+        control_layer_tag_ = particles_.getVariableDataByName<Real>("ControlLayerTag");
+        is_internal_ = particles_.getVariableDataByName<Real>("IsInternalParticle");
+        inside_original_bbox_ = particles_.getVariableDataByName<Real>("InsideOriginalBBox");
+        original_cylinder_radial_ratio_ =
+            particles_.getVariableDataByName<Real>("OriginalCylinderRadialRatio");
+
+        std::cout << std::fixed << std::setprecision(9)
+                  << "[OriginalCylinderTag] axis=x"
+                  << ", x_min=" << original_min_[0]
+                  << ", x_max=" << original_max_[0]
+                  << ", center_y=" << cylinder_center_[1]
+                  << ", center_z=" << cylinder_center_[2]
+                  << ", radius=" << cylinder_radius_
+                  << ", radius_with_margin=" << cylinder_radius_with_margin_
+                  << std::endl;
+    }
+
+    void exec()
+    {
+        const size_t total = particles_.TotalRealParticles();
+        size_t internal_count = 0;
+        size_t bbox_count = 0;
+        size_t inlet_count = 0;
+        size_t outlet_count = 0;
+        size_t front_count = 0;
+
+        for (size_t i = 0; i < total; ++i)
+        {
+            const Vecd &x = pos_[i];
+
+            bool in_bbox = insideBox(x, original_min_, original_max_);
+
+            Real dy = x[1] - cylinder_center_[1];
+            Real dz = x[2] - cylinder_center_[2];
+            Real r = std::sqrt(dy * dy + dz * dz);
+            original_cylinder_radial_ratio_[i] =
+                cylinder_radius_ > TinyReal ? r / cylinder_radius_ : Real(0.0);
+
+            bool internal = insideOriginalAxisXCylinder(x, r);
+
+            inside_original_bbox_[i] = in_bbox ? Real(1.0) : Real(0.0);
+            is_internal_[i] = internal ? Real(1.0) : Real(0.0);
+            if (in_bbox) ++bbox_count;
+            if (internal) ++internal_count;
+
+            // RegionTag 只表达“是否属于原始圆柱主流体域”：
+            //   1 = 原始圆柱内部；
+            //   4 = 扩展 box 外部流体。
+            // 入口、出口、前端层单独写入 ControlLayerTag，避免把圆柱主区域切碎。
+            Real region_tag = internal ? Real(1.0) : Real(4.0);
+            Real layer_tag = Real(0.0);
+
+            auto qi = inlet_.query(x);
+            if (qi.inside_lateral_extent &&
+                qi.signed_inward_distance >= -inlet_outer_thickness_ &&
+                qi.signed_inward_distance <= inlet_inner_thickness_)
+            {
+                layer_tag = Real(2.0);
+                ++inlet_count;
+            }
+
+            auto qo = outlet_.query(x);
+            if (qo.inside_lateral_extent &&
+                qo.signed_inward_distance >= -outlet_outer_thickness_ &&
+                qo.signed_inward_distance <= outlet_inner_thickness_)
+            {
+                layer_tag = Real(3.0);
+                ++outlet_count;
+            }
+
+            if (x[0] <= box_min_[0] + front_layer_thickness_)
+            {
+                layer_tag = Real(5.0);
+                ++front_count;
+            }
+
+            region_tag_[i] = region_tag;
+            control_layer_tag_[i] = layer_tag;
+        }
+
+        std::cout << "[RegionTagging] total=" << total
+                  << ", inside_original_cylinder=" << internal_count
+                  << ", inside_original_bbox=" << bbox_count
+                  << ", inlet_layer=" << inlet_count
+                  << ", outlet_layer=" << outlet_count
+                  << ", front_layer=" << front_count
+                  << std::endl;
+    }
+
+private:
+    bool insideOriginalAxisXCylinder(const Vecd &x, Real radial_distance) const
+    {
+        Real x_margin = Real(0.25) * particle_spacing_;
+        if (x[0] < original_min_[0] - x_margin ||
+            x[0] > original_max_[0] + x_margin)
+            return false;
+        return radial_distance <= cylinder_radius_with_margin_;
+    }
+};
+
+//==============================================================================
+// 入口质量流入控制层：入口外侧若干层 + 入口内侧少量层均强制速度。
+//==============================================================================
+
+class PlanarMassFlowInletCondition
+{
+private:
+    BaseParticles &particles_;
+    Vecd *pos_;
+    Vecd *vel_;
+    Real *rho_;
+    Real *p_;
+    CurvedSurfaceFromSTL &inlet_;
+    Real inlet_outer_thickness_;
+    Real inlet_inner_thickness_;
+    Real target_speed_;
+    Real ramp_time_;
+    Real *physical_time_;
+    Real rho_ref_;
+    Real c_ref_;
+    Real p_ref_;
+
+public:
+    PlanarMassFlowInletCondition(FluidBody &fluid_body,
+                                 CurvedSurfaceFromSTL &inlet,
+                                 Real inlet_outer_thickness,
+                                 Real inlet_inner_thickness,
+                                 Real target_speed,
+                                 Real ramp_time,
+                                 Real rho_ref, Real c_ref, Real p_ref)
+        : particles_(fluid_body.getBaseParticles()),
+          pos_(particles_.ParticlePositions()),
+          vel_(particles_.getVariableDataByName<Vecd>("Velocity")),
+          rho_(particles_.getVariableDataByName<Real>("Density")),
+          p_(particles_.getVariableDataByName<Real>("Pressure")),
+          inlet_(inlet), inlet_outer_thickness_(inlet_outer_thickness), inlet_inner_thickness_(inlet_inner_thickness),
+          target_speed_(target_speed), ramp_time_(ramp_time),
+          physical_time_(fluid_body.getSPHSystem().getSystemVariableDataByName<Real>("PhysicalTime")),
+          rho_ref_(rho_ref), c_ref_(c_ref), p_ref_(p_ref) {}
+
+    Real currentSpeed() const
+    {
+        Real t = *physical_time_;
+        return (t < ramp_time_) ? 0.5 * target_speed_ * (1.0 - std::cos(Pi * t / ramp_time_)) : target_speed_;
+    }
+
+    void exec(Real dt = 0.0)
+    {
+        (void)dt;
+        const size_t total = particles_.TotalRealParticles();
+        const Real speed = currentSpeed();
+        const Real rho_target = rho_ref_ + p_ref_ / (c_ref_ * c_ref_);
+        for (size_t i = 0; i < total; ++i)
+        {
+            auto q = inlet_.query(pos_[i]);
+            if (!q.inside_lateral_extent) continue;
+            if (q.signed_inward_distance < -inlet_outer_thickness_ || q.signed_inward_distance > inlet_inner_thickness_) continue;
+
+            vel_[i] = speed * q.inward_normal;
+            // 对入口外侧 reservoir 粒子重置 p/rho；入口内侧粒子不强制重置压力，避免过强压力钉死。
+            if (q.signed_inward_distance < 0.0)
+            {
+                p_[i] = p_ref_;
+                rho_[i] = rho_target;
+            }
+        }
+    }
+};
+
+//==============================================================================
+// 出口自由压力层：采样内侧压力，然后赋给外侧支撑层，近似 dp/dn = 0。
+//==============================================================================
+
+class PlanarFreePressureOutletCondition
+{
+private:
+    BaseParticles &particles_;
+    Vecd *pos_;
+    Vecd *vel_;
+    Real *rho_;
+    Real *p_;
+    CurvedSurfaceFromSTL &outlet_;
+    Real sample_inner_thickness_;
+    Real support_outer_thickness_;
+    Real backflow_damping_;
+    Real fallback_pressure_;
+    Real fallback_density_;
+    Real sampled_pressure_;
+    Real sampled_density_;
+    size_t sample_count_;
+
+public:
+    PlanarFreePressureOutletCondition(FluidBody &fluid_body,
+                                      CurvedSurfaceFromSTL &outlet,
+                                      Real sample_inner_thickness,
+                                      Real support_outer_thickness,
+                                      Real backflow_damping,
+                                      Real fallback_pressure,
+                                      Real fallback_density)
+        : particles_(fluid_body.getBaseParticles()),
+          pos_(particles_.ParticlePositions()),
+          vel_(particles_.getVariableDataByName<Vecd>("Velocity")),
+          rho_(particles_.getVariableDataByName<Real>("Density")),
+          p_(particles_.getVariableDataByName<Real>("Pressure")),
+          outlet_(outlet), sample_inner_thickness_(sample_inner_thickness), support_outer_thickness_(support_outer_thickness),
+          backflow_damping_(backflow_damping), fallback_pressure_(fallback_pressure), fallback_density_(fallback_density),
+          sampled_pressure_(fallback_pressure), sampled_density_(fallback_density), sample_count_(0) {}
+
+    void exec(Real dt = 0.0)
+    {
+        (void)dt;
+        sample();
+        apply();
+    }
+
+    Real sampledPressure() const { return sampled_pressure_; }
+    Real sampledDensity() const { return sampled_density_; }
+    size_t sampleCount() const { return sample_count_; }
+
+private:
+    void sample()
+    {
+        const size_t total = particles_.TotalRealParticles();
+        Real psum = 0.0, rsum = 0.0;
+        size_t count = 0;
+        for (size_t i = 0; i < total; ++i)
+        {
+            auto q = outlet_.query(pos_[i]);
+            if (!q.inside_lateral_extent) continue;
+            if (q.signed_inward_distance >= 0.0 && q.signed_inward_distance <= sample_inner_thickness_)
+            {
+                psum += p_[i];
+                rsum += rho_[i];
+                ++count;
+            }
+        }
+        sample_count_ = count;
+        if (count > 0)
+        {
+            sampled_pressure_ = psum / Real(count);
+            sampled_density_ = rsum / Real(count);
+        }
+        else
+        {
+            sampled_pressure_ = fallback_pressure_;
+            sampled_density_ = fallback_density_;
+        }
+    }
+
+    void apply()
+    {
+        const size_t total = particles_.TotalRealParticles();
+        Vecd outward = -outlet_.inwardNormal();
+        for (size_t i = 0; i < total; ++i)
+        {
+            auto q = outlet_.query(pos_[i]);
+            if (!q.inside_lateral_extent) continue;
+            // 只给出口面外侧支撑层施加零梯度压力，内侧由流动自然决定。
+            if (q.signed_inward_distance < 0.0 && q.signed_inward_distance >= -support_outer_thickness_)
+            {
+                p_[i] = sampled_pressure_;
+                rho_[i] = sampled_density_;
+
+                // 可选弱回流阻尼。u_out < 0 表示指向域内。
+                Real u_out = vel_[i].dot(outward);
+                if (u_out < 0.0)
+                {
+                    vel_[i] -= backflow_damping_ * u_out * outward;
+                }
+            }
+        }
+    }
+};
+
+//==============================================================================
+// 出口粒子回收：粒子越过出口压力 buffer 后，移动到入口最外侧 storage 区。
+//==============================================================================
+
+class OutletToInletParticleRecycler
+{
+private:
+    BaseParticles &particles_;
+    Vecd *pos_;
+    Vecd *vel_;
+    Real *rho_;
+    Real *p_;
+    Real *recycle_tag_;
+    CurvedSurfaceFromSTL &inlet_;
+    CurvedSurfaceFromSTL &outlet_;
+    Real outlet_recycle_distance_;
+    Real inlet_storage_distance_;
+    Real inlet_storage_band_;
+    Real target_speed_;
+    Real ramp_time_;
+    Real *physical_time_;
+    Real rho_ref_;
+    Real c_ref_;
+    Real p_ref_;
+    size_t recycled_total_;
+    size_t recycled_last_exec_;
+
+public:
+    OutletToInletParticleRecycler(FluidBody &fluid_body,
+                                  CurvedSurfaceFromSTL &inlet,
+                                  CurvedSurfaceFromSTL &outlet,
+                                  Real outlet_recycle_distance,
+                                  Real inlet_storage_distance,
+                                  Real inlet_storage_band,
+                                  Real target_speed,
+                                  Real ramp_time,
+                                  Real rho_ref, Real c_ref, Real p_ref)
+        : particles_(fluid_body.getBaseParticles()),
+          pos_(particles_.ParticlePositions()),
+          vel_(particles_.getVariableDataByName<Vecd>("Velocity")),
+          rho_(particles_.getVariableDataByName<Real>("Density")),
+          p_(particles_.getVariableDataByName<Real>("Pressure")),
+          inlet_(inlet), outlet_(outlet),
+          outlet_recycle_distance_(outlet_recycle_distance),
+          inlet_storage_distance_(inlet_storage_distance),
+          inlet_storage_band_(inlet_storage_band),
+          target_speed_(target_speed), ramp_time_(ramp_time),
+          physical_time_(fluid_body.getSPHSystem().getSystemVariableDataByName<Real>("PhysicalTime")),
+          rho_ref_(rho_ref), c_ref_(c_ref), p_ref_(p_ref),
+          recycled_total_(0), recycled_last_exec_(0)
+    {
+        particles_.registerStateVariable<Real>("RecycleTag");
+        recycle_tag_ = particles_.getVariableDataByName<Real>("RecycleTag");
+        const size_t total = particles_.TotalRealParticles();
+        for (size_t i = 0; i < total; ++i) recycle_tag_[i] = 0.0;
+    }
+
+    Real currentSpeed() const
+    {
+        Real t = *physical_time_;
+        return (t < ramp_time_) ? 0.5 * target_speed_ * (1.0 - std::cos(Pi * t / ramp_time_)) : target_speed_;
+    }
+
+    void exec(Real dt = 0.0)
+    {
+        (void)dt;
+        recycled_last_exec_ = 0;
+        const size_t total = particles_.TotalRealParticles();
+        const Real speed = currentSpeed();
+        const Real rho_target = rho_ref_ + p_ref_ / (c_ref_ * c_ref_);
+
+        for (size_t i = 0; i < total; ++i)
+        {
+            recycle_tag_[i] = 0.0;
+            auto qo = outlet_.query(pos_[i]);
+            if (!qo.inside_lateral_extent) continue;
+
+            // 出口外侧：signed_inward_distance < 0。越过压力 buffer + extra 后回收入入口外侧。
+            if (qo.signed_inward_distance < -outlet_recycle_distance_)
+            {
+                auto sp = inlet_.samplePointByIndex(i, recycled_total_ + recycled_last_exec_);
+                Real r = deterministicUnit(i, recycled_total_ + recycled_last_exec_);
+                Real storage_offset = inlet_storage_distance_ + (r - Real(0.5)) * inlet_storage_band_;
+                storage_offset = std::max(storage_offset, Real(0.25) * inlet_storage_distance_);
+
+                pos_[i] = sp.point - storage_offset * sp.inward_normal;
+                vel_[i] = speed * sp.inward_normal;
+                p_[i] = p_ref_;
+                rho_[i] = rho_target;
+                recycle_tag_[i] = 1.0;
+                ++recycled_last_exec_;
+            }
+        }
+        recycled_total_ += recycled_last_exec_;
+    }
+
+    size_t recycledLastExec() const { return recycled_last_exec_; }
+    size_t recycledTotal() const { return recycled_total_; }
+
+private:
+    static uint64_t splitmix64(uint64_t x)
+    {
+        x += 0x9e3779b97f4a7c15ULL;
+        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+        return x ^ (x >> 31);
+    }
+
+    static Real deterministicUnit(size_t i, size_t j)
+    {
+        uint64_t x = static_cast<uint64_t>(i + 1) * 0x9e3779b97f4a7c15ULL;
+        x ^= static_cast<uint64_t>(j + 1) * 0xbf58476d1ce4e5b9ULL;
+        uint64_t h = splitmix64(x);
+        return Real((h >> 11) * (1.0 / 9007199254740992.0));
+    }
+};
+
+//==============================================================================
+// 保证粒子仍在 box 内：作为几何壁面的补充保护。
+//==============================================================================
+
+class BoxConfinementCondition
+{
+private:
+    BaseParticles &particles_;
+    Vecd *pos_;
+    Vecd *vel_;
+    Vecd bmin_, bmax_;
+    Real eps_;
+
+public:
+    BoxConfinementCondition(FluidBody &fluid_body, const Vecd &bmin, const Vecd &bmax, Real eps)
+        : particles_(fluid_body.getBaseParticles()),
+          pos_(particles_.ParticlePositions()),
+          vel_(particles_.getVariableDataByName<Vecd>("Velocity")),
+          bmin_(bmin), bmax_(bmax), eps_(eps) {}
+
+    void exec(Real dt = 0.0)
+    {
+        (void)dt;
+        const size_t total = particles_.TotalRealParticles();
+        for (size_t i = 0; i < total; ++i)
+        {
+            for (int k = 0; k < Dimensions; ++k)
+            {
+                if (pos_[i][k] < bmin_[k] + eps_)
+                {
+                    pos_[i][k] = bmin_[k] + eps_;
+                    if (vel_[i][k] < 0.0) vel_[i][k] = 0.0;
+                }
+                if (pos_[i][k] > bmax_[k] - eps_)
+                {
+                    pos_[i][k] = bmax_[k] - eps_;
+                    if (vel_[i][k] > 0.0) vel_[i][k] = 0.0;
+                }
+            }
+        }
+    }
+};
+
+//==============================================================================
+// 简单诊断
+//==============================================================================
+
+class LayerDiagnostics
+{
+private:
+    BaseParticles &particles_;
+    Vecd *pos_;
+    Vecd *vel_;
+    Real *p_;
+    CurvedSurfaceFromSTL &inlet_;
+    CurvedSurfaceFromSTL &outlet_;
+    Real inlet_outer_thickness_, inlet_inner_thickness_;
+    Real outlet_outer_thickness_, outlet_inner_thickness_;
+
+public:
+    LayerDiagnostics(FluidBody &fluid_body,
+                     CurvedSurfaceFromSTL &inlet, CurvedSurfaceFromSTL &outlet,
+                     Real inlet_outer_thickness, Real inlet_inner_thickness,
+                     Real outlet_outer_thickness, Real outlet_inner_thickness)
+        : particles_(fluid_body.getBaseParticles()),
+          pos_(particles_.ParticlePositions()),
+          vel_(particles_.getVariableDataByName<Vecd>("Velocity")),
+          p_(particles_.getVariableDataByName<Real>("Pressure")),
+          inlet_(inlet), outlet_(outlet),
+          inlet_outer_thickness_(inlet_outer_thickness), inlet_inner_thickness_(inlet_inner_thickness),
+          outlet_outer_thickness_(outlet_outer_thickness), outlet_inner_thickness_(outlet_inner_thickness) {}
+
+    void print(size_t ite, Real physical_time, const PlanarFreePressureOutletCondition &outlet_condition) const
+    {
+        size_t inlet_count = 0, outlet_count = 0;
+        Real inlet_mean_un = 0.0, outlet_mean_p = 0.0;
+        Real max_speed = 0.0;
+        const size_t total = particles_.TotalRealParticles();
+        for (size_t i = 0; i < total; ++i)
+        {
+            max_speed = std::max(max_speed, vel_[i].norm());
+            auto qi = inlet_.query(pos_[i]);
+            if (qi.inside_lateral_extent && qi.signed_inward_distance >= -inlet_outer_thickness_ && qi.signed_inward_distance <= inlet_inner_thickness_)
+            {
+                inlet_mean_un += vel_[i].dot(qi.inward_normal);
+                ++inlet_count;
+            }
+            auto qo = outlet_.query(pos_[i]);
+            if (qo.inside_lateral_extent && qo.signed_inward_distance >= -outlet_outer_thickness_ && qo.signed_inward_distance <= outlet_inner_thickness_)
+            {
+                outlet_mean_p += p_[i];
+                ++outlet_count;
+            }
+        }
+        if (inlet_count > 0) inlet_mean_un /= Real(inlet_count);
+        if (outlet_count > 0) outlet_mean_p /= Real(outlet_count);
+
+        std::cout << std::fixed << std::setprecision(9)
+                  << "[Diag] N=" << ite
+                  << ", Time=" << physical_time
+                  << ", particles=" << total
+                  << ", inlet_count=" << inlet_count
+                  << ", inlet_mean(v.n)=" << inlet_mean_un
+                  << ", outlet_count=" << outlet_count
+                  << ", outlet_mean_p=" << outlet_mean_p
+                  << ", outlet_sample_p=" << outlet_condition.sampledPressure()
+                  << ", outlet_sample_count=" << outlet_condition.sampleCount()
+                  << ", max|v|=" << max_speed
+                  << std::endl;
+    }
+};
+
+//==============================================================================
+// Main
+//==============================================================================
+
+int main(int ac, char *av[])
+{
+    using Kernel = float;
+    using Index = int;
+
+    SPH_Parameters<Kernel, Index> parameters("../input/sph_parameter.in");
+
+    const std::string fluid_stl = parameters.filename_input_fluid;
+    const std::string inlet_surface_stl = parameters.filename_input_inlet;
+    const std::string outlet_surface_stl = parameters.filename_input_outlet;
+
+    const Real length_scale = parameters.lengthScale;
+    const Real margin_param = Real(parameters.margin);
+
+    SurfaceMesh<Kernel, Index> fluid_mesh = SurfaceMesh<Kernel, Index>::loadSTL(fluid_stl);
+    SurfaceMesh<Kernel, Index> inlet_mesh = SurfaceMesh<Kernel, Index>::loadSTL(inlet_surface_stl);
+    SurfaceMesh<Kernel, Index> outlet_mesh = SurfaceMesh<Kernel, Index>::loadSTL(outlet_surface_stl);
+
+    auto fluid_bbox = scaledBoundingBox(fluid_mesh, length_scale);
+    auto inlet_bbox = scaledBoundingBox(inlet_mesh, length_scale);
+    auto outlet_bbox = scaledBoundingBox(outlet_mesh, length_scale);
+
+    Vecd original_min = fluid_bbox.first;
+    Vecd original_max = fluid_bbox.second;
+    Vecd original_span = original_max - original_min;
+    Real global_resolution = original_span.norm() / CaseParam::reference_resolution_divisor;
+
+    Real inlet_outer_thickness = CaseParam::inlet_extension_layers * global_resolution;
+    Real inlet_storage_thickness = CaseParam::inlet_storage_layers * global_resolution;
+    Real inlet_inner_thickness = CaseParam::inlet_inner_control_layers * global_resolution;
+    Real inlet_lateral_margin = CaseParam::inlet_lateral_margin_layers * global_resolution;
+    Real outlet_outer_thickness = CaseParam::outlet_support_layers * global_resolution;
+    Real outlet_inner_thickness = CaseParam::outlet_inner_sample_layers * global_resolution;
+    Real outlet_recycle_extra_thickness = CaseParam::outlet_recycle_extra_layers * global_resolution;
+    Real outlet_lateral_margin = CaseParam::outlet_lateral_margin_layers * global_resolution;
+    Real general_margin = std::max(margin_param, CaseParam::general_box_margin_layers * global_resolution);
+    Real wall_thickness = CaseParam::wall_thickness_layers * global_resolution;
+
+    Real inlet_query_radius = inlet_outer_thickness + inlet_storage_thickness + inlet_inner_thickness + inlet_lateral_margin;
+    Real outlet_query_radius = outlet_outer_thickness + outlet_inner_thickness + outlet_recycle_extra_thickness + outlet_lateral_margin;
+
+    Vecd bulk_reference = 0.5 * (original_min + original_max);
+    CurvedSurfaceFromSTL inlet_surface(inlet_surface_stl, length_scale, bulk_reference, inlet_query_radius);
+    CurvedSurfaceFromSTL outlet_surface(outlet_surface_stl, length_scale, bulk_reference, outlet_query_radius);
+
+    // 根据原始流体域、入口曲面、出口曲面及其外侧 buffer 自动扩展计算 box。
+    // 关键修改：当前圆柱验证算例不再把 inlet/outlet 的外扩距离无差别加到 x/y/z 三个方向，
+    // 以免生成过长、过宽的长方体流体池。侧壁入口主要扩展 y/z，出口只扩展 +x，前端只留壁面薄层。
+    Real inlet_total_extension = inlet_outer_thickness + inlet_storage_thickness + inlet_lateral_margin;
+    Real outlet_total_extension = outlet_outer_thickness + outlet_recycle_extra_thickness + outlet_lateral_margin;
+
+    Vecd box_min, box_max;
+    if (CaseParam::use_axis_x_cylinder_support_box)
+    {
+        box_min = original_min;
+        box_max = original_max;
+        box_min[0] = original_min[0] - Real(0.5) * wall_thickness - general_margin;
+        box_max[0] = original_max[0] + outlet_total_extension + general_margin;
+        box_min[1] = original_min[1] - inlet_total_extension - general_margin;
+        box_max[1] = original_max[1] + inlet_total_extension + general_margin;
+        box_min[2] = original_min[2] - inlet_total_extension - general_margin;
+        box_max[2] = original_max[2] + inlet_total_extension + general_margin;
+    }
+    else
+    {
+        box_min = componentMin(componentMin(fluid_bbox.first, inlet_bbox.first), outlet_bbox.first);
+        box_max = componentMax(componentMax(fluid_bbox.second, inlet_bbox.second), outlet_bbox.second);
+        box_min = componentMin(box_min, inlet_bbox.first - inlet_total_extension * Vecd::Ones());
+        box_max = componentMax(box_max, inlet_bbox.second + inlet_total_extension * Vecd::Ones());
+        box_min = componentMin(box_min, outlet_bbox.first - outlet_total_extension * Vecd::Ones());
+        box_max = componentMax(box_max, outlet_bbox.second + outlet_total_extension * Vecd::Ones());
+        box_min -= general_margin * Vecd::Ones();
+        box_max += general_margin * Vecd::Ones();
+    }
+
+    // 当前验证工况的真实前端壁面取原始流体域 x_min，而不是扩展 box 的 x_min。
+    const Real front_wall_x = original_min[0];
+
+    const std::string generated_front_wall_stl = "./generated_front_wall_slab.stl";
+    writeFrontWallDiskSTL(generated_front_wall_stl, front_wall_x,
+                          original_min, original_max,
+                          wall_thickness,
+                          Real(1.5) * global_resolution,
+                          96);
+
+    Real inlet_area = inlet_surface.totalArea();
+    if (inlet_area <= TinyReal)
+    {
+        std::cerr << "[Error] inlet area <= 0" << std::endl;
+        return 1;
+    }
+
+    Real target_mass_flow_rate = CaseParam::inlet_mass_flow_rate;
+    if (target_mass_flow_rate <= TinyReal)
+        target_mass_flow_rate = CaseParam::rho_f * CaseParam::fallback_mean_normal_speed * inlet_area;
+    Real inlet_mean_normal_speed = target_mass_flow_rate / (CaseParam::rho_f * inlet_area);
+    Real physical_c_f = CaseParam::physicalSoundSpeed();
+    Real c_f = CaseParam::use_physical_sound_speed
+                   ? physical_c_f
+                   : std::max(CaseParam::sound_speed_ratio * inlet_mean_normal_speed,
+                              CaseParam::minimum_sound_speed);
+    Real rho_initial = CaseParam::rho_f + CaseParam::initial_pressure / (c_f * c_f);
+    Real advection_reference_velocity = std::max(inlet_mean_normal_speed,
+                                                 CaseParam::reference_velocity_for_dt);
+
+    Vecd system_min = box_min - (wall_thickness + general_margin) * Vecd::Ones();
+    Vecd system_max = box_max + (wall_thickness + general_margin) * Vecd::Ones();
+
+    std::cout << std::fixed << std::setprecision(9)
+              << "[Geometry] original fluid bbox min=(" << original_min[0] << ", " << original_min[1] << ", " << original_min[2] << ")\n"
+              << "[Geometry] original fluid bbox max=(" << original_max[0] << ", " << original_max[1] << ", " << original_max[2] << ")\n"
+              << "[Geometry] support/search box min=(" << box_min[0] << ", " << box_min[1] << ", " << box_min[2] << ")\n"
+              << "[Geometry] support/search box max=(" << box_max[0] << ", " << box_max[1] << ", " << box_max[2] << ")\n"
+              << "[Geometry] fluid particles are generated from real closed fluid.stl, not from this box.\n"
+              << "[Geometry] front wall x = " << front_wall_x << "\n"
+              << "[Geometry] dp = " << global_resolution << "\n"
+              << "[InletSurface] triangles=" << inlet_surface.triangleCount()
+              << ", area=" << inlet_area
+              << ", mean_inward_normal=(" << inlet_surface.inwardNormal()[0] << ", " << inlet_surface.inwardNormal()[1] << ", " << inlet_surface.inwardNormal()[2] << ")\n"
+              << "[OutletSurface] triangles=" << outlet_surface.triangleCount()
+              << ", area=" << outlet_surface.totalArea()
+              << ", mean_inward_normal=(" << outlet_surface.inwardNormal()[0] << ", " << outlet_surface.inwardNormal()[1] << ", " << outlet_surface.inwardNormal()[2] << ")\n"
+              << "[Inlet] target_mass_flow_rate=" << target_mass_flow_rate
+              << ", mean_normal_speed=" << inlet_mean_normal_speed
+              << ", outer_thickness=" << inlet_outer_thickness
+              << ", storage_thickness=" << inlet_storage_thickness
+              << ", inner_thickness=" << inlet_inner_thickness << "\n"
+              << "[Outlet] support_outer_thickness=" << outlet_outer_thickness
+              << ", sample_inner_thickness=" << outlet_inner_thickness
+              << ", recycle_extra_thickness=" << outlet_recycle_extra_thickness << "\n"
+              << "[SolidRocketAutoParam] Pc_abs=" << CaseParam::chamber_pressure_abs
+              << ", T_c=" << CaseParam::chamber_temperature
+              << ", R_gas=" << CaseParam::gas_constant
+              << ", gamma=" << CaseParam::heat_capacity_ratio
+              << ", physical_sound_speed=" << physical_c_f << "\n"
+              << "[Fluid] rho0=" << CaseParam::rho_f
+              << ", mu=" << CaseParam::mu_f
+              << ", p0_gauge=" << CaseParam::initial_pressure
+              << ", p_abs_offset=" << CaseParam::chamber_absolute_pressure_offset
+              << ", numerical_c_f=" << c_f
+              << ", rho_initial=" << rho_initial
+              << ", advection_U_ref=" << advection_reference_velocity << std::endl;
+
+    SPHSystem system(BoundingBoxd(system_min, system_max), global_resolution);
+    system.handleCommandlineOptions(ac, av);
+
+    auto fluid_shape = makeShared<StlClosedVolumeShape>("RealFluidDomainShape", fluid_stl, length_scale);
+    auto wall_shape = makeShared<StlClosedVolumeShape>("FrontWallSlabShape", generated_front_wall_stl, 1.0);
+
+    FluidBody fluid_body(system, fluid_shape);
+    SolidBody wall_body(system, wall_shape);
+
+    fluid_body.defineClosure<WeaklyCompressibleFluid, Viscosity>(ConstructArgs(CaseParam::rho_f, c_f), CaseParam::mu_f);
+    fluid_body.generateParticles<BaseParticles, Lattice>();
+
+    wall_body.defineMaterial<Solid>();
+    wall_body.generateParticles<BaseParticles, Lattice>();
+
+    InnerRelation fluid_inner(fluid_body);
+    ContactRelation fluid_wall_contact(fluid_body, {&wall_body});
+    ComplexRelation fluid_complex(fluid_inner, fluid_wall_contact);
+
+    SimpleDynamics<NormalDirectionFromBodyShape> wall_normal_direction(wall_body);
+
+    Dynamics1Level<fluid_dynamics::Integration1stHalfWithWallRiemann> pressure_relaxation(fluid_inner, fluid_wall_contact);
+    Dynamics1Level<fluid_dynamics::Integration2ndHalfWithWallNoRiemann> density_relaxation(fluid_inner, fluid_wall_contact);
+    InteractionWithUpdate<fluid_dynamics::DensitySummationComplex> update_density_by_summation(fluid_inner, fluid_wall_contact);
+    InteractionWithUpdate<fluid_dynamics::ViscousForceWithWall> viscous_force(fluid_inner, fluid_wall_contact);
+    InteractionWithUpdate<fluid_dynamics::TransportVelocityCorrectionComplex<AllParticles>> transport_velocity_correction(fluid_inner, fluid_wall_contact);
+
+    ReduceDynamics<fluid_dynamics::AdvectionViscousTimeStep> get_fluid_advection_time_step_size(fluid_body, advection_reference_velocity);
+    ReduceDynamics<fluid_dynamics::AcousticTimeStep> get_fluid_time_step_size(fluid_body);
+
+    ParticleSorting particle_sorting(fluid_body);
+    InteractionDynamics<fluid_dynamics::VorticityInner> compute_vorticity(fluid_inner);
+
+    UniformInitialPressureField initialize_pressure(fluid_body, CaseParam::rho_f, c_f, CaseParam::initial_pressure);
+
+    PlanarMassFlowInletCondition inlet_condition(fluid_body, inlet_surface,
+                                                 inlet_outer_thickness, inlet_inner_thickness,
+                                                 inlet_mean_normal_speed, CaseParam::inlet_ramp_time,
+                                                 CaseParam::rho_f, c_f, CaseParam::initial_pressure);
+
+    PlanarFreePressureOutletCondition outlet_condition(fluid_body, outlet_surface,
+                                                       outlet_inner_thickness, outlet_outer_thickness,
+                                                       0.25,
+                                                       CaseParam::outlet_pressure, rho_initial);
+
+    Real outlet_recycle_distance = outlet_outer_thickness + outlet_recycle_extra_thickness;
+    Real inlet_storage_distance = inlet_outer_thickness + Real(0.5) * inlet_storage_thickness;
+    Real inlet_storage_band = inlet_storage_thickness;
+    OutletToInletParticleRecycler particle_recycler(fluid_body, inlet_surface, outlet_surface,
+                                                    outlet_recycle_distance,
+                                                    inlet_storage_distance,
+                                                    inlet_storage_band,
+                                                    inlet_mean_normal_speed,
+                                                    CaseParam::inlet_ramp_time,
+                                                    CaseParam::rho_f, c_f, CaseParam::initial_pressure);
+
+    AbsolutePressureOutputField absolute_pressure_output(fluid_body, CaseParam::chamber_absolute_pressure_offset);
+    CurvedBoundaryFieldOutput curved_boundary_output(fluid_body, inlet_surface, outlet_surface);
+
+    RegionTagging region_tagger(fluid_body,
+                                original_min, original_max,
+                                box_min, box_max,
+                                inlet_surface, outlet_surface,
+                                inlet_outer_thickness, inlet_inner_thickness,
+                                outlet_outer_thickness, outlet_inner_thickness,
+                                2.0 * global_resolution,
+                                global_resolution);
+
+    LayerDiagnostics diagnostics(fluid_body, inlet_surface, outlet_surface,
+                                 inlet_outer_thickness, inlet_inner_thickness,
+                                 outlet_outer_thickness, outlet_inner_thickness);
+
+    BodyStatesRecordingToVtp write_result(system);
+    write_result.addToWrite<Real>(fluid_body, "Pressure");
+    write_result.addToWrite<Real>(fluid_body, "Density");
+    write_result.addToWrite<Vecd>(fluid_body, "Velocity");
+    write_result.addToWrite<Real>(fluid_body, "RegionTag");
+    write_result.addToWrite<Real>(fluid_body, "ControlLayerTag");
+    write_result.addToWrite<Real>(fluid_body, "IsInternalParticle");
+    write_result.addToWrite<Real>(fluid_body, "InsideOriginalBBox");
+    write_result.addToWrite<Real>(fluid_body, "OriginalCylinderRadialRatio");
+    write_result.addToWrite<Real>(fluid_body, "AbsolutePressure");
+    write_result.addToWrite<Real>(fluid_body, "InletSignedDistance");
+    write_result.addToWrite<Real>(fluid_body, "OutletSignedDistance");
+    write_result.addToWrite<Real>(fluid_body, "InletNormalVelocity");
+    write_result.addToWrite<Real>(fluid_body, "OutletNormalVelocity");
+    write_result.addToWrite<Real>(fluid_body, "RecycleTag");
+
+    system.initializeSystemCellLinkedLists();
+    system.initializeSystemConfigurations();
+    wall_normal_direction.exec();
+
+    initialize_pressure.exec();
+    inlet_condition.exec(0.0);
+    outlet_condition.exec(0.0);
+    particle_recycler.exec(0.0);
+    region_tagger.exec();
+    absolute_pressure_output.exec();
+    curved_boundary_output.exec();
+
+    Real &physical_time = *system.getSystemVariableDataByName<Real>("PhysicalTime");
+    size_t number_of_iterations = 0;
+
+    size_t output_index = 0;
+    write_result.writeToFile(output_index);
+
+    while (physical_time < CaseParam::end_time)
+    {
+        Real integration_time = 0.0;
+
+        while (integration_time < CaseParam::output_interval && physical_time < CaseParam::end_time)
+        {
+            Real dt_to_output = CaseParam::output_interval - integration_time;
+            Real dt_to_end = CaseParam::end_time - physical_time;
+            Real Dt_limit = std::min(dt_to_output, dt_to_end);
+            Real Dt = std::min(get_fluid_advection_time_step_size.exec(), Dt_limit);
+            if (!std::isfinite(Dt) || Dt <= TinyReal)
+            {
+                std::cerr << "[Error] Invalid Dt = " << Dt
+                          << ", physical_time = " << physical_time
+                          << ", Dt_limit = " << Dt_limit
+                          << ", inlet_mean_normal_speed = " << inlet_mean_normal_speed
+                          << ", c_f = " << c_f
+                          << ", rho_initial = " << rho_initial
+                          << std::endl;
+                return 2;
+            }
+
+            update_density_by_summation.exec();
+            inlet_condition.exec(0.0);
+            outlet_condition.exec(0.0);
+            viscous_force.exec();
+            transport_velocity_correction.exec();
+
+            Real relaxation_time = 0.0;
+            size_t inner_ite_dt = 0;
+
+            while (relaxation_time < Dt)
+            {
+                Real dt = std::min(get_fluid_time_step_size.exec(), Dt - relaxation_time);
+                if (!std::isfinite(dt) || dt <= TinyReal)
+                {
+                    std::cerr << "[Error] Invalid acoustic dt = " << dt
+                              << ", physical_time = " << physical_time
+                              << ", Dt = " << Dt
+                              << ", relaxation_time = " << relaxation_time << std::endl;
+                    return 3;
+                }
+
+                inlet_condition.exec(dt);
+                outlet_condition.exec(dt);
+
+                pressure_relaxation.exec(dt);
+                density_relaxation.exec(dt);
+
+                inlet_condition.exec(dt);
+                outlet_condition.exec(dt);
+                particle_recycler.exec(dt);
+
+                relaxation_time += dt;
+                integration_time += dt;
+                physical_time += dt;
+                inner_ite_dt++;
+            }
+
+            particle_recycler.exec(Dt);
+
+            fluid_body.updateCellLinkedList();
+            wall_body.updateCellLinkedList();
+            fluid_complex.updateConfiguration();
+
+            if (number_of_iterations % CaseParam::sorting_interval == 0 && number_of_iterations != 0)
+            {
+                particle_sorting.exec();
+            }
+
+            if (number_of_iterations % CaseParam::screen_output_interval == 0)
+            {
+                std::cout << std::fixed << std::setprecision(9)
+                          << "N=" << number_of_iterations
+                          << ", Time=" << physical_time
+                          << ", Dt=" << Dt
+                          << ", inner_ite=" << inner_ite_dt
+                          << ", RealParticles=" << fluid_body.getBaseParticles().TotalRealParticles()
+                          << std::endl;
+                diagnostics.print(number_of_iterations, physical_time, outlet_condition);
+                std::cout << "[Recycle] last=" << particle_recycler.recycledLastExec()
+                          << ", total=" << particle_recycler.recycledTotal() << std::endl;
+            }
+
+            number_of_iterations++;
+        }
+
+        compute_vorticity.exec();
+        region_tagger.exec();
+        absolute_pressure_output.exec();
+        curved_boundary_output.exec();
+        ++output_index;
+        write_result.writeToFile(output_index);
+    }
+
+    return 0;
+}
